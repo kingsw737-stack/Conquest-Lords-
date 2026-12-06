@@ -44,7 +44,7 @@ document.body.prepend(renderer.domElement);
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(SKY);
 scene.fog = new THREE.Fog(SKY, FOG_NEAR, FOG_FAR);
-const camera = new THREE.PerspectiveCamera(55, 1, 0.5, FOG_FAR + 30);
+const camera = new THREE.PerspectiveCamera(55, 1, 0.5, FOG_FAR + 80);
 camera.position.set(0, 30, 20);
 scene.add(new THREE.HemisphereLight(0xffffff, 0x556644, 0.95));
 const sun = new THREE.DirectionalLight(0xfff2d8, 0.7); sun.position.set(30, 60, 20); scene.add(sun);
@@ -295,11 +295,50 @@ function pickTerrain(cx, cy) {
   }
   return null;
 }
-renderer.domElement.addEventListener('pointerdown', e => {
+/* ---- RuneScape-style camera: orbit around the player, zoom in and out ----
+   Mouse: wheel = zoom, right/middle/left-drag = rotate, arrow keys = rotate and tilt.
+   Touch: one finger drag = rotate, pinch = zoom, two-finger drag up/down = tilt, quick tap = walk. */
+const cam = { yaw: 0, pitch: 0.93, dist: 15, distT: 15 };
+const MIN_D = 5, MAX_D = 36, MIN_P = 0.2, MAX_P = 1.4;
+const clampN = (v, a, b) => Math.max(a, Math.min(b, v));
+const el = renderer.domElement, ptrs = new Map(), keys = new Set();
+let multi = false;
+function twoPtrs() { const a = [...ptrs.values()]; return { d: Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y), my: (a[0].y + a[1].y) / 2 }; }
+let pinchD = 0, pinchY = 0;
+el.addEventListener('contextmenu', e => e.preventDefault());
+el.addEventListener('pointerdown', e => {
+  try { el.setPointerCapture(e.pointerId); } catch (_) {}
+  ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY, t: performance.now(), moved: false, btn: e.button });
+  if (ptrs.size >= 2) { multi = true; const t = twoPtrs(); pinchD = t.d; pinchY = t.my; }
+});
+el.addEventListener('pointermove', e => {
+  const p = ptrs.get(e.pointerId); if (!p) return;
+  const dx = e.clientX - p.x, dy = e.clientY - p.y; p.x = e.clientX; p.y = e.clientY;
+  if (Math.hypot(p.x - p.sx, p.y - p.sy) > 8) p.moved = true;
+  if (ptrs.size === 1) {
+    if (p.moved || p.btn !== 0) { cam.yaw -= dx * 0.006; cam.pitch = clampN(cam.pitch + dy * 0.005, MIN_P, MAX_P); }
+  } else if (ptrs.size === 2) {
+    const t = twoPtrs();
+    if (pinchD > 0 && t.d > 0) cam.distT = clampN(cam.distT * pinchD / t.d, MIN_D, MAX_D);
+    cam.pitch = clampN(cam.pitch + (t.my - pinchY) * 0.004, MIN_P, MAX_P);
+    pinchD = t.d; pinchY = t.my;
+  }
+});
+function endPtr(e, cancelled) {
+  const p = ptrs.get(e.pointerId); if (!p) return;
+  const wasTap = !cancelled && !multi && !p.moved && p.btn === 0 && performance.now() - p.t < 600;
+  ptrs.delete(e.pointerId);
+  if (ptrs.size === 0) multi = false;
+  if (!wasTap) return;
   const h = pickTerrain(e.clientX, e.clientY); if (!h) return;
   marker.position.set(h.x, h.y + .06, h.z); marker.visible = true;
   send({ t: 'move', x: h.x, z: h.z });
-});
+}
+el.addEventListener('pointerup', e => endPtr(e, false));
+el.addEventListener('pointercancel', e => endPtr(e, true));
+el.addEventListener('wheel', e => { e.preventDefault(); cam.distT = clampN(cam.distT * Math.exp(e.deltaY * 0.0012), MIN_D, MAX_D); }, { passive: false });
+addEventListener('keydown', e => { if (document.activeElement !== chatEl && e.key.startsWith('Arrow')) { keys.add(e.key); e.preventDefault(); } });
+addEventListener('keyup', e => keys.delete(e.key));
 
 /* ================= main loop ================= */
 const v = new THREE.Vector3();
@@ -321,13 +360,21 @@ function frame(now) {
   fpsN++; fpsT += dt; if (fpsT >= 1) { fps = fpsN; fpsN = 0; fpsT = 0; }
   const k = 1 - Math.exp(-12 * dt);
   avatars.forEach(a => follow(a, k, now, 400));
-  for (const [id, a] of mons) { if (now - a.seen > 1500) { removeMon(id); continue; } follow(a, k, now, 45); }
+  for (const [id, a] of mons) { if (now - a.seen > 1500) { removeMon(id); continue; } follow(a, k, now, 45 + cam.dist); }
   const me = avatars.get(myId);
   if (me) {
     const p = me.group.position;
-    camera.position.lerp(new THREE.Vector3(p.x, p.y + 12, p.z + 9), 1 - Math.exp(-5 * dt));
-    const gh = Core.heightAt(camera.position.x, camera.position.z) + 3; if (camera.position.y < gh) camera.position.y = gh;
-    camera.lookAt(p);
+    if (keys.has('ArrowLeft')) cam.yaw += 1.8 * dt;
+    if (keys.has('ArrowRight')) cam.yaw -= 1.8 * dt;
+    if (keys.has('ArrowUp')) cam.pitch = clampN(cam.pitch + 1.2 * dt, MIN_P, MAX_P);
+    if (keys.has('ArrowDown')) cam.pitch = clampN(cam.pitch - 1.2 * dt, MIN_P, MAX_P);
+    cam.dist += (cam.distT - cam.dist) * (1 - Math.exp(-10 * dt));
+    const hz = Math.cos(cam.pitch) * cam.dist;
+    camera.position.lerp(new THREE.Vector3(p.x + Math.sin(cam.yaw) * hz, p.y + 1.2 + Math.sin(cam.pitch) * cam.dist, p.z + Math.cos(cam.yaw) * hz), 1 - Math.exp(-16 * dt));
+    const gh = Core.heightAt(camera.position.x, camera.position.z) + 2; if (camera.position.y < gh) camera.position.y = gh;
+    camera.lookAt(p.x, p.y + 1.2, p.z);
+    /* zoomed out the camera is further from the player, so pull the fog in to keep the unloaded edge hidden */
+    scene.fog.far = Math.max(40, FOG_FAR - Math.max(0, hz - 9)); scene.fog.near = scene.fog.far * 0.5;
     planChunks(p.x, p.z);
     if (marker.visible && Math.hypot(p.x - marker.position.x, p.z - marker.position.z) < .5) marker.visible = false;
     hudT += dt;
