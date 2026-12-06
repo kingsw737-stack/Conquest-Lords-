@@ -3,15 +3,17 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
-<meta name="theme-color" content="#87a7e6">
+<meta name="theme-color" content="#9fc2ee">
 <title>Realm</title>
 <style>
-html,body{margin:0;height:100%;overflow:hidden;background:#87a7e6;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;touch-action:none;-webkit-user-select:none;user-select:none}
+html,body{margin:0;height:100%;overflow:hidden;background:#9fc2ee;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;touch-action:none;-webkit-user-select:none;user-select:none}
 canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
 .tag{position:fixed;left:0;top:0;transform:translate(-50%,-100%);color:#fff;font-size:12px;font-weight:600;text-shadow:0 1px 3px #000;pointer-events:none;white-space:nowrap}
+.tag.mon{color:#ffb0a0;font-size:11px}
 #hud{position:fixed;left:8px;top:calc(env(safe-area-inset-top) + 8px);width:min(360px,72vw)}
-#status{color:#fff;font-size:12px;text-shadow:0 1px 3px #000;margin-bottom:4px}
-#log{height:104px;overflow:hidden;display:flex;flex-direction:column;justify-content:flex-end;font-size:13px;color:#fff;text-shadow:0 1px 3px #000;pointer-events:none}
+#status,#loc{color:#fff;font-size:12px;text-shadow:0 1px 3px #000;margin-bottom:2px}
+#loc{font-weight:700}
+#log{height:96px;overflow:hidden;display:flex;flex-direction:column;justify-content:flex-end;font-size:13px;color:#fff;text-shadow:0 1px 3px #000;pointer-events:none}
 #chat{width:100%;box-sizing:border-box;margin-top:4px;padding:8px 10px;border:1px solid #ffffff60;border-radius:10px;background:#0006;color:#fff;font:inherit;font-size:14px;outline:none;-webkit-user-select:text;user-select:text}
 #chat::placeholder{color:#ffffffb0}
 </style>
@@ -19,6 +21,7 @@ canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
 <body>
 <div id="hud">
   <div id="status">Connecting...</div>
+  <div id="loc"></div>
   <div id="log"></div>
   <input id="chat" type="text" maxlength="120" placeholder="Say something..." enterkeyhint="send" autocomplete="off">
 </div>
@@ -26,111 +29,318 @@ canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
 <script src="core.js"></script>
 <script>
 'use strict';
-/* ---------- scene ---------- */
-const renderer = new THREE.WebGLRenderer({ antialias: true });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+const CHUNK = Core.CHUNK, LIM = Core.WORLD / CHUNK;
+const qs = new URLSearchParams(location.search);
+const MOBILE = /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent);
+/* View distance in chunks. Phones default to 3; try ?r=2 on a slow phone or ?r=4 on a fast one. */
+const CFG = { R: Math.max(1, Math.min(5, +(qs.get('r') || 3))), BUDGET_MS: 6 };
+CFG.UNLOAD = CFG.R + 1;
+const FOG_FAR = CFG.R * CHUNK - 4, FOG_NEAR = FOG_FAR * 0.5, SKY = 0x9fc2ee;
+
+/* ================= scene ================= */
+const renderer = new THREE.WebGLRenderer({ antialias: !MOBILE, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, MOBILE ? 1.5 : 2));
 document.body.prepend(renderer.domElement);
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x87a7e6);
-const camera = new THREE.PerspectiveCamera(55, 1, 0.1, 300);
-camera.position.set(0, 12, 9); camera.lookAt(0, 0, 0);
-scene.add(new THREE.HemisphereLight(0xffffff, 0x446644, 0.95));
-const sun = new THREE.DirectionalLight(0xffffff, 0.6); sun.position.set(20, 40, 10); scene.add(sun);
-const ground = new THREE.Mesh(new THREE.PlaneGeometry(100, 100), new THREE.MeshLambertMaterial({ color: 0x4c9a4c }));
-ground.rotation.x = -Math.PI / 2; scene.add(ground);
-scene.add(new THREE.GridHelper(100, 50, 0x3f8a3f, 0x3f8a3f));
+scene.background = new THREE.Color(SKY);
+scene.fog = new THREE.Fog(SKY, FOG_NEAR, FOG_FAR);
+const camera = new THREE.PerspectiveCamera(55, 1, 0.5, FOG_FAR + 30);
+camera.position.set(0, 30, 20);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x556644, 0.95));
+const sun = new THREE.DirectionalLight(0xfff2d8, 0.7); sun.position.set(30, 60, 20); scene.add(sun);
+const water = new THREE.Mesh(new THREE.PlaneGeometry(CFG.R * CHUNK * 2 + 80, CFG.R * CHUNK * 2 + 80),
+  new THREE.MeshLambertMaterial({ color: 0x2f78b8, transparent: true, opacity: 0.72 }));
+water.rotation.x = -Math.PI / 2; scene.add(water);
 const marker = new THREE.Mesh(new THREE.RingGeometry(0.3, 0.45, 24), new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide }));
-marker.rotation.x = -Math.PI / 2; marker.position.y = 0.03; marker.visible = false; scene.add(marker);
+marker.rotation.x = -Math.PI / 2; marker.visible = false; scene.add(marker);
 function resize() { renderer.setSize(innerWidth, innerHeight); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); }
 addEventListener('resize', resize); resize();
 
-/* ---------- players ---------- */
-const avatars = new Map();   /* id -> { group, target, tag } */
+/* ================= low-poly mesh builder (everything in a chunk is merged into one mesh) ================= */
+const COS = Math.cos, SIN = Math.sin;
+const mk = () => ({ p: [], c: [] });
+/* T = transform of one object: position x,y,z, rotation ry, scale s */
+function P(T, lx, ly, lz) { const c = COS(T.ry), s = SIN(T.ry); return [T.x + (lx * c + lz * s) * T.s, T.y + ly * T.s, T.z + (-lx * s + lz * c) * T.s]; }
+function tri(b, a, c2, d, col) { b.p.push(a[0], a[1], a[2], c2[0], c2[1], c2[2], d[0], d[1], d[2]); for (let i = 0; i < 3; i++) b.c.push(col[0], col[1], col[2]); }
+function quad(b, a, c2, d, e, col) { tri(b, a, c2, d, col); tri(b, a, d, e, col); }
+function box(b, T, cx, cy, cz, sx, sy, sz, col) {
+  const x0 = cx - sx / 2, x1 = cx + sx / 2, y0 = cy, y1 = cy + sy, z0 = cz - sz / 2, z1 = cz + sz / 2;
+  const v = [P(T, x0, y0, z0), P(T, x1, y0, z0), P(T, x1, y0, z1), P(T, x0, y0, z1), P(T, x0, y1, z0), P(T, x1, y1, z0), P(T, x1, y1, z1), P(T, x0, y1, z1)];
+  quad(b, v[4], v[7], v[6], v[5], col); quad(b, v[0], v[4], v[5], v[1], col); quad(b, v[1], v[5], v[6], v[2], col);
+  quad(b, v[2], v[6], v[7], v[3], col); quad(b, v[3], v[7], v[4], v[0], col);
+}
+function prism(b, T, cx, cy, cz, r, rt, h, n, col) {
+  const lo = [], hi = [];
+  for (let i = 0; i < n; i++) { const a = i / n * 6.2832; lo.push(P(T, cx + COS(a) * r, cy, cz + SIN(a) * r)); hi.push(P(T, cx + COS(a) * rt, cy + h, cz + SIN(a) * rt)); }
+  const top = P(T, cx, cy + h, cz);
+  for (let i = 0; i < n; i++) { const j = (i + 1) % n; if (rt > 0) { quad(b, lo[i], lo[j], hi[j], hi[i], col); tri(b, hi[i], hi[j], top, col); } else tri(b, lo[i], lo[j], top, col); }
+}
+const cone = (b, T, cx, cy, cz, r, h, n, col) => prism(b, T, cx, cy, cz, r, 0, h, n, col);
+function roof(b, T, cx, cy, cz, sx, sz, h, col) {
+  const a = P(T, cx - sx / 2, cy, cz - sz / 2), c2 = P(T, cx + sx / 2, cy, cz - sz / 2), d = P(T, cx + sx / 2, cy, cz + sz / 2), e = P(T, cx - sx / 2, cy, cz + sz / 2), t = P(T, cx, cy + h, cz);
+  tri(b, a, e, t, col); tri(b, e, d, t, col); tri(b, d, c2, t, col); tri(b, c2, a, t, col);
+}
+const IT = (1 + Math.sqrt(5)) / 2, IL = Math.hypot(1, IT);
+const IV = [[-1, IT, 0], [1, IT, 0], [-1, -IT, 0], [1, -IT, 0], [0, -1, IT], [0, 1, IT], [0, -1, -IT], [0, 1, -IT], [IT, 0, -1], [IT, 0, 1], [-IT, 0, -1], [-IT, 0, 1]].map(v => v.map(c => c / IL));
+const IF = [[0,11,5],[0,5,1],[0,1,7],[0,7,10],[0,10,11],[1,5,9],[5,11,4],[11,10,2],[10,7,6],[7,1,8],[3,9,4],[3,4,2],[3,2,6],[3,6,8],[3,8,9],[4,9,5],[2,4,11],[6,2,10],[8,6,7],[9,8,1]];
+function blob(b, T, cx, cy, cz, rx, ry, rz, col, seed) {
+  const pts = IV.map((v, i) => { const j = .82 + .3 * Core.hash(i, 3, Math.floor(seed * 1000)); return P(T, cx + v[0] * rx * j, cy + v[1] * ry * j, cz + v[2] * rz * j); });
+  for (const f of IF) tri(b, pts[f[0]], pts[f[1]], pts[f[2]], col);
+}
+const sh = (c, k) => [c[0] * k, c[1] * k, c[2] * k];
+function geoFrom(b) {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(b.p, 3));
+  g.setAttribute('color', new THREE.Float32BufferAttribute(b.c, 3));
+  g.computeVertexNormals(); g.computeBoundingSphere(); return g;
+}
+
+/* ================= reusable asset library (swap any of these for a .glb model later) ================= */
+const STONE = [.55, .54, .52], DARK = [.2, .18, .2], WOOD = [.40, .28, .16];
+const ORE = { copper: [.85, .48, .25], iron: [.55, .38, .32], coal: [.1, .1, .12], gold: [.98, .82, .25] };
+const ASSETS = {
+  oak(b, T, v) { const g = [.18 + .12 * v, .46 + .14 * v, .16]; prism(b, T, 0, 0, 0, .28, .2, 1.9, 6, WOOD); blob(b, T, 0, 1.6, 0, 1.5, 1.25, 1.5, g, v); blob(b, T, .5, 2.4, .2, .9, .8, .9, sh(g, 1.12), v + .3); },
+  pine(b, T, v) { const g = [.11, .32 + .06 * v, .2]; prism(b, T, 0, 0, 0, .26, .2, 1.4, 6, WOOD); cone(b, T, 0, .8, 0, 1.5, 1.9, 7, g); cone(b, T, 0, 1.9, 0, 1.2, 1.7, 7, sh(g, 1.1)); cone(b, T, 0, 2.9, 0, .8, 1.6, 7, sh(g, 1.2)); },
+  cactus(b, T, v) { const g = [.25, .55, .28]; prism(b, T, 0, 0, 0, .35, .3, 2.6, 5, g); box(b, T, .55, 1.2, 0, .8, .25, .25, g); box(b, T, .85, 1.2, 0, .25, .9, .25, g); },
+  dead(b, T, v) { const g = [.33, .27, .22]; prism(b, T, 0, 0, 0, .25, .12, 3, 5, g); box(b, T, .5, 2.0, 0, 1.1, .14, .14, g); box(b, T, -.4, 2.5, .2, .9, .12, .12, g); },
+  rock(b, T, v) { const k = .85 + .3 * v; blob(b, T, 0, .45, 0, 1.1, .75, .95, sh(STONE, k), v); },
+  ore(b, T, v, t) { blob(b, T, 0, .5, 0, 1.2, .85, 1.0, [.38, .37, .38], .3); const c = ORE[t] || ORE.coal; blob(b, T, .5, .9, .3, .35, .3, .35, c, .1); blob(b, T, -.4, .8, .5, .3, .25, .3, c, .5); blob(b, T, .1, 1.2, -.3, .3, .3, .3, c, .8); },
+  fish(b, T) { prism(b, T, 0, 0, 0, .9, .9, .04, 10, [.85, .94, 1]); prism(b, T, 0, 0, 0, .4, .4, .08, 8, [.3, .55, .85]); },
+  house(b, T, v) {
+    const w = v < .33 ? [.86, .8, .66] : v < .66 ? [.75, .72, .68] : [.8, .68, .55];
+    box(b, T, 0, 0, 0, 5, 2.8, 4, w); roof(b, T, 0, 2.8, 0, 5.8, 4.8, 2, [.58, .28, .2]); box(b, T, 0, 0, 2.02, 1, 1.8, .1, [.25, .15, .08]);
+  },
+  hall(b, T, v) { box(b, T, 0, 0, 0, 9, 3.6, 6, [.78, .72, .6]); roof(b, T, 0, 3.6, 0, 10, 7, 2.8, [.4, .3, .5]); box(b, T, 0, 0, 3.02, 1.6, 2.4, .1, [.25, .15, .08]); },
+  tower(b, T) { prism(b, T, 0, 0, 0, 2.6, 2.3, 11, 8, STONE); cone(b, T, 0, 11, 0, 3.2, 3.6, 8, [.3, .34, .55]); },
+  wall(b, T, len) { box(b, T, 0, 0, 0, len, 6, 2.4, STONE); box(b, T, 0, 6, 0, len, .7, 2.9, sh(STONE, .8)); },
+  keep(b, T) {
+    box(b, T, 0, 0, 0, 12, 13, 12, [.6, .58, .55]); box(b, T, 0, 13, 0, 7, 4, 7, [.55, .53, .5]); cone(b, T, 0, 17, 0, 5.5, 4, 4, [.5, .2, .2]);
+    for (const sx of [-6, 6]) for (const sz of [-6, 6]) { prism(b, T, sx, 0, sz, 1.7, 1.5, 16, 7, STONE); cone(b, T, sx, 16, sz, 2.1, 2.6, 7, [.3, .34, .55]); }
+    box(b, T, 0, 0, 6.02, 2.4, 3.6, .1, [.25, .15, .08]);
+  },
+  well(b, T) { prism(b, T, 0, 0, 0, 1.1, 1.1, .9, 8, STONE); box(b, T, -.9, 0, 0, .2, 2.4, .2, WOOD); box(b, T, .9, 0, 0, .2, 2.4, .2, WOOD); roof(b, T, 0, 2.4, 0, 2.4, 1.8, .9, [.5, .3, .2]); },
+  portal(b, T) {
+    box(b, T, -2.4, 0, 0, 1.3, 5.2, 1.3, STONE); box(b, T, 2.4, 0, 0, 1.3, 5.2, 1.3, STONE); box(b, T, 0, 5.2, 0, 6.4, 1.3, 1.5, sh(STONE, .85));
+    box(b, T, 0, 0, -.2, 3.6, 5.2, .4, [.04, .02, .08]); box(b, T, 0, 0, 1.6, 4.6, .3, 1.2, sh(STONE, .9)); box(b, T, 0, 0, 2.4, 5.4, .15, 1, sh(STONE, .95));
+  },
+  pillar(b, T, v) { const h = 1.5 + v * 2.5; prism(b, T, 0, 0, 0, .65, .55, h, 6, sh(STONE, .9)); box(b, T, 0, h, 0, 1.5, .25, 1.5, sh(STONE, .8)); }
+};
+const TREE_KINDS = ['oak', 'pine', 'cactus', 'dead'];
+
+/* ================= monster models (built once per type, shared by all monsters of that type) ================= */
+function humanoid(b, skin, cloth, sc) {
+  const T = { x: 0, y: 0, z: 0, ry: 0, s: sc };
+  box(b, T, -.15, 0, 0, .2, .7, .22, cloth); box(b, T, .15, 0, 0, .2, .7, .22, cloth); box(b, T, 0, .7, 0, .6, .8, .35, cloth);
+  box(b, T, -.42, .75, 0, .16, .65, .18, skin); box(b, T, .42, .75, 0, .16, .65, .18, skin); blob(b, T, 0, 1.75, 0, .3, .3, .3, skin, .5);
+}
+function wolfLike(b, c, sc) {
+  const T = { x: 0, y: 0, z: 0, ry: 0, s: sc }, l = sh(c, 1.15), d = sh(c, .5);
+  box(b, T, 0, .4, 0, .5, .55, 1.2, c); box(b, T, 0, .55, .8, .38, .38, .45, l); box(b, T, 0, .5, 1.1, .2, .18, .25, d); box(b, T, 0, .6, -.75, .14, .14, .55, c);
+  for (const x of [-.17, .17]) for (const z of [-.4, .4]) box(b, T, x, 0, z, .14, .42, .14, d);
+  box(b, T, -.12, .9, .75, .08, .14, .08, d); box(b, T, .12, .9, .75, .08, .14, .08, d);
+}
+const MON = {
+  goblin: b => humanoid(b, [.35, .62, .28], [.45, .3, .15], .9),
+  skeleton: b => humanoid(b, [.9, .9, .84], [.8, .8, .74], 1.05),
+  wolf: b => wolfLike(b, [.45, .42, .4], 1), frostwolf: b => wolfLike(b, [.85, .9, .95], 1.05),
+  scorpion(b) { const T = { x: 0, y: 0, z: 0, ry: 0, s: 1 }, c = [.78, .6, .3]; box(b, T, 0, .2, 0, .7, .25, .9, c); box(b, T, 0, .35, -.6, .14, .14, .5, c); box(b, T, 0, .45, -.85, .14, .6, .14, c); box(b, T, 0, 1.0, -.65, .14, .14, .45, c); blob(b, T, 0, 1.05, -.45, .12, .12, .12, [.5, .1, .1], .2); box(b, T, -.5, .2, .7, .25, .15, .5, c); box(b, T, .5, .2, .7, .25, .15, .5, c); },
+  crab(b) { const T = { x: 0, y: 0, z: 0, ry: 0, s: 1 }, c = [.85, .35, .25]; box(b, T, 0, .2, 0, .9, .3, .7, c); box(b, T, -.6, .25, .5, .3, .2, .4, sh(c, 1.1)); box(b, T, .6, .25, .5, .3, .2, .4, sh(c, 1.1)); blob(b, T, -.2, .6, .3, .08, .08, .08, [0, 0, 0], .1); blob(b, T, .2, .6, .3, .08, .08, .08, [0, 0, 0], .1); },
+  golem(b) { const T = { x: 0, y: 0, z: 0, ry: 0, s: 1.3 }, g = [.5, .5, .52]; box(b, T, -.45, 0, 0, .5, .9, .5, g); box(b, T, .45, 0, 0, .5, .9, .5, g); box(b, T, 0, .9, 0, 1.5, 1.5, .9, sh(g, 1.1)); box(b, T, -1, .9, 0, .5, 1.4, .5, g); box(b, T, 1, .9, 0, .5, 1.4, .5, g); box(b, T, 0, 2.4, .05, .7, .6, .6, sh(g, .9)); blob(b, T, 0, 2.3, .4, .15, .1, .1, [1, .6, .2], .4); },
+  lurker(b) { const T = { x: 0, y: 0, z: 0, ry: 0, s: 1 }, c = [.22, .32, .2]; blob(b, T, 0, .7, 0, .9, .7, 1.1, c, .2); blob(b, T, 0, .5, .8, .4, .3, .4, c, .6); blob(b, T, -.25, .95, .8, .12, .12, .12, [1, .9, .2], .3); blob(b, T, .25, .95, .8, .12, .12, .12, [1, .9, .2], .5); }
+};
+const monGeo = {}, monMat = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide });
+
+/* ================= chunks ================= */
+const terrainMat = new THREE.MeshLambertMaterial({ vertexColors: true });
+const decoMat = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide });
+const chunks = new Map();
+let queue = [], lastCC = null;
+function buildTerrain(cx, cz) {
+  const N = 16, step = CHUNK / N, M = N + 3, x0 = cx * CHUNK, z0 = cz * CHUNK, hs = new Float32Array(M * M);
+  for (let j = 0; j < M; j++) for (let i = 0; i < M; i++) hs[j * M + i] = Core.heightAt(x0 + (i - 1) * step, z0 + (j - 1) * step);
+  const V = (N + 1) * (N + 1), pos = new Float32Array(V * 3), nor = new Float32Array(V * 3), col = new Float32Array(V * 3);
+  for (let j = 0; j <= N; j++) for (let i = 0; i <= N; i++) {
+    const k = j * (N + 1) + i, h = hs[(j + 1) * M + i + 1];
+    const nx = hs[(j + 1) * M + i] - hs[(j + 1) * M + i + 2], ny = 2 * step, nz = hs[j * M + i + 1] - hs[(j + 2) * M + i + 1], nl = Math.hypot(nx, ny, nz);
+    const x = x0 + i * step, z = z0 + j * step;
+    pos[k * 3] = x; pos[k * 3 + 1] = h; pos[k * 3 + 2] = z;
+    nor[k * 3] = nx / nl; nor[k * 3 + 1] = ny / nl; nor[k * 3 + 2] = nz / nl;
+    const c = Core.BIOMES[Core.biomeAt(x, z, h)].col, vr = .92 + .16 * Core.hash(cx * N + i, cz * N + j, 5);
+    let r = c[0] * vr, g = c[1] * vr, bl = c[2] * vr;
+    const mix = (c2, t) => { t = Math.max(0, Math.min(1, t)); r += (c2[0] - r) * t; g += (c2[1] - g) * t; bl += (c2[2] - bl) * t; };
+    const ny2 = ny / nl;
+    if (ny2 < .85) mix([.45, .43, .41], (.85 - ny2) / .25);          /* steep slopes show bare rock */
+    if (h > 55) mix([.95, .96, 1], (h - 55) / 12);                    /* snow caps */
+    if (h < .2) { const d = Math.max(.35, 1 + h * .12); r *= d; g *= d; bl *= d; }   /* darker lake and river beds */
+    col[k * 3] = r; col[k * 3 + 1] = g; col[k * 3 + 2] = bl;
+  }
+  const idx = new Uint16Array(N * N * 6); let q = 0;
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) { const a = j * (N + 1) + i, bb = a + N + 1, c = a + 1, d = bb + 1; idx[q++] = a; idx[q++] = bb; idx[q++] = c; idx[q++] = c; idx[q++] = bb; idx[q++] = d; }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('normal', new THREE.BufferAttribute(nor, 3)); g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  g.setIndex(new THREE.BufferAttribute(idx, 1)); g.computeBoundingSphere();
+  return new THREE.Mesh(g, terrainMat);
+}
+function buildDeco(f) {
+  const b = mk(), T = (o, s) => ({ x: o.x, y: o.y, z: o.z, ry: (o.r || 0) * 6.2832, s: s || 1 });
+  for (const t of f.trees) ASSETS[TREE_KINDS[t.k]](b, T(t, t.s), t.v);
+  for (const r of f.rocks) ASSETS.rock(b, T(r, r.s), r.v);
+  for (const o of f.ores) ASSETS.ore(b, T(o, 1), .5, o.t);
+  for (const w of f.fish) ASSETS.fish(b, { x: w.x, y: .07, z: w.z, ry: 0, s: 1 });
+  for (const s of f.buildings) ASSETS[s.p](b, { x: s.x, y: s.y, z: s.z, ry: s.ry, s: 1 }, s.v);
+  if (!b.p.length) return null;
+  return new THREE.Mesh(geoFrom(b), decoMat);
+}
+function loadChunk(cx, cz) {
+  const grp = new THREE.Group(), f = Core.chunkFeatures(cx, cz);
+  grp.add(buildTerrain(cx, cz));
+  const d = buildDeco(f); if (d) grp.add(d);
+  scene.add(grp); chunks.set(cx + ',' + cz, { cx, cz, grp });
+}
+function unloadChunk(k, c) {
+  scene.remove(c.grp);
+  c.grp.children.forEach(m => m.geometry.dispose());
+  chunks.delete(k);
+}
+/* decide which chunks should exist around the player; they are built a few ms per frame so the game never freezes */
+function planChunks(px, pz) {
+  const ccx = Math.floor(px / CHUNK), ccz = Math.floor(pz / CHUNK);
+  if (lastCC && lastCC[0] === ccx && lastCC[1] === ccz) return;
+  lastCC = [ccx, ccz]; queue = [];
+  for (let dz = -CFG.R; dz <= CFG.R; dz++) for (let dx = -CFG.R; dx <= CFG.R; dx++) {
+    const d = Math.hypot(dx, dz), cx = ccx + dx, cz = ccz + dz;
+    if (d > CFG.R + .4 || cx < -LIM || cx >= LIM || cz < -LIM || cz >= LIM || chunks.has(cx + ',' + cz)) continue;
+    queue.push({ cx, cz, d });
+  }
+  queue.sort((a, b) => a.d - b.d);
+  for (const [k, c] of [...chunks]) if (Math.max(Math.abs(c.cx - ccx), Math.abs(c.cz - ccz)) > CFG.UNLOAD) unloadChunk(k, c);
+}
+function pumpChunks() {
+  const t0 = performance.now();
+  while (queue.length && (performance.now() - t0 < CFG.BUDGET_MS || t0 === 0)) { const q = queue.shift(); if (!chunks.has(q.cx + ',' + q.cz)) loadChunk(q.cx, q.cz); }
+}
+
+/* ================= players and monsters ================= */
+const avatars = new Map(), mons = new Map();
 let myId = -1;
+function makeTag(text, cls) { const d = document.createElement('div'); d.className = 'tag ' + (cls || ''); d.textContent = text; document.body.appendChild(d); return d; }
 function addAvatar(id, name, x, z) {
   if (avatars.has(id)) return;
-  const col = new THREE.Color().setHSL((id * 0.137) % 1, 0.6, 0.55);
-  const g = new THREE.Group();
-  const body = new THREE.Mesh(new THREE.CylinderGeometry(0.4, 0.4, 1.3, 14), new THREE.MeshLambertMaterial({ color: col }));
-  body.position.y = 0.65;
-  const head = new THREE.Mesh(new THREE.SphereGeometry(0.38, 14, 12), new THREE.MeshLambertMaterial({ color: 0xf0cfa0 }));
-  head.position.y = 1.55;
-  g.add(body, head); g.position.set(x, 0, z); scene.add(g);
-  const tag = document.createElement('div'); tag.className = 'tag'; tag.textContent = name; document.body.appendChild(tag);
-  avatars.set(id, { group: g, target: new THREE.Vector3(x, 0, z), tag });
+  const g = new THREE.Group(), col = new THREE.Color().setHSL((id * 0.137) % 1, 0.6, 0.55);
+  const body = new THREE.Mesh(new THREE.CylinderGeometry(0.4, 0.4, 1.3, 12), new THREE.MeshLambertMaterial({ color: col })); body.position.y = 0.65;
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.38, 12, 10), new THREE.MeshLambertMaterial({ color: 0xf0cfa0 })); head.position.y = 1.55;
+  g.add(body, head); g.position.set(x, Core.heightAt(x, z), z); scene.add(g);
+  avatars.set(id, { group: g, target: new THREE.Vector3(x, 0, z), tag: makeTag(name) });
 }
-function removeAvatar(id) {
-  const a = avatars.get(id); if (!a) return;
-  scene.remove(a.group); a.tag.remove(); avatars.delete(id);
+function removeAvatar(id) { const a = avatars.get(id); if (!a) return; scene.remove(a.group); a.tag.remove(); avatars.delete(id); }
+function clearAvatars() { for (const id of [...avatars.keys()]) removeAvatar(id); for (const id of [...mons.keys()]) removeMon(id); myId = -1; }
+function addMon(id, type, lvl, x, z) {
+  if (!monGeo[type]) { const b = mk(); MON[type](b); monGeo[type] = geoFrom(b); }
+  const mesh = new THREE.Mesh(monGeo[type], monMat); mesh.position.set(x, Core.heightAt(x, z), z); scene.add(mesh);
+  const a = { group: mesh, target: new THREE.Vector3(x, 0, z), tag: makeTag((Core.MONSTERS[type] || {}).name + ' Lv' + lvl, 'mon'), seen: performance.now() };
+  mons.set(id, a); return a;
 }
-function clearAvatars() { for (const id of [...avatars.keys()]) removeAvatar(id); myId = -1; }
+function removeMon(id) { const a = mons.get(id); if (!a) return; scene.remove(a.group); a.tag.remove(); mons.delete(id); }
 
-/* ---------- network ---------- */
-const statusEl = document.getElementById('status'), logEl = document.getElementById('log'), chatEl = document.getElementById('chat');
+/* ================= network ================= */
+const statusEl = document.getElementById('status'), locEl = document.getElementById('loc'), logEl = document.getElementById('log'), chatEl = document.getElementById('chat');
 const WS_URL = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host;
-let ws = null, myName = 'Wanderer' + (1000 + Math.floor(Math.random() * 9000));
+let ws = null, myName = 'Wanderer' + (1000 + Math.floor(Math.random() * 9000)), online = false;
 try { const s = localStorage.getItem('realm_name'); if (s) myName = s; else localStorage.setItem('realm_name', myName); } catch (e) {}
-
 function send(o) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
 function addChat(name, text) {
   const d = document.createElement('div'); d.textContent = name + ': ' + text; logEl.appendChild(d);
-  while (logEl.children.length > 8) logEl.removeChild(logEl.firstChild);
+  while (logEl.children.length > 7) logEl.removeChild(logEl.firstChild);
 }
 function connect() {
   statusEl.textContent = 'Connecting...';
   ws = new WebSocket(WS_URL);
-  ws.onopen = () => { statusEl.textContent = 'Online as ' + myName; send({ t: 'hello', name: myName }); };
-  ws.onclose = () => { statusEl.textContent = 'Disconnected, retrying...'; clearAvatars(); setTimeout(connect, 3000); };
+  ws.onopen = () => { online = true; send({ t: 'hello', name: myName }); };
+  ws.onclose = () => { online = false; statusEl.textContent = 'Disconnected, retrying...'; clearAvatars(); setTimeout(connect, 3000); };
   ws.onerror = () => { try { ws.close(); } catch (e) {} };
   ws.onmessage = ev => {
     let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
-    if (m.t === 'welcome') { myId = m.id; m.players.forEach(p => addAvatar(p.id, p.name, p.x, p.z)); }
+    if (m.t === 'welcome') {
+      myId = m.id; m.players.forEach(p => addAvatar(p.id, p.name, p.x, p.z));
+      const me = avatars.get(myId); if (me) camera.position.copy(me.group.position).add(new THREE.Vector3(0, 12, 9));
+    }
     else if (m.t === 'join') addAvatar(m.id, m.name, m.x, m.z);
     else if (m.t === 'leave') removeAvatar(m.id);
-    else if (m.t === 'snap') m.p.forEach(e => { const a = avatars.get(e[0]); if (a) a.target.set(e[1], 0, e[2]); });
+    else if (m.t === 'snap') {
+      m.p.forEach(e => { const a = avatars.get(e[0]); if (a) a.target.set(e[1], 0, e[2]); });
+      const now = performance.now();
+      m.m.forEach(e => { const a = mons.get(e[0]) || addMon(e[0], e[1], e[4], e[2], e[3]); a.target.set(e[2], 0, e[3]); a.seen = now; });
+    }
     else if (m.t === 'chat') addChat(m.name, m.text);
   };
 }
 chatEl.addEventListener('keydown', e => {
   if (e.key !== 'Enter') return;
-  const t = Core.cleanChat(chatEl.value);
-  if (t) send({ t: 'chat', text: t });
+  const t = Core.cleanChat(chatEl.value); if (t) send({ t: 'chat', text: t });
   chatEl.value = ''; chatEl.blur();
 });
 
-/* ---------- tap / click to move ---------- */
-const ray = new THREE.Raycaster(), plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), hit = new THREE.Vector3(), ndc = new THREE.Vector2();
+/* ================= tap / click on the terrain to walk there ================= */
+const ray = new THREE.Raycaster(), ndc = new THREE.Vector2();
+function pickTerrain(cx, cy) {
+  ndc.set(cx / innerWidth * 2 - 1, -(cy / innerHeight) * 2 + 1); ray.setFromCamera(ndc, camera);
+  const o = ray.ray.origin, d = ray.ray.direction; let prev = 0;
+  for (let t = 1; t < 220; t += 1.5) {
+    if (o.y + d.y * t < Core.heightAt(o.x + d.x * t, o.z + d.z * t)) {
+      let lo = prev, hi = t;
+      for (let k = 0; k < 6; k++) { const mid = (lo + hi) / 2; if (o.y + d.y * mid < Core.heightAt(o.x + d.x * mid, o.z + d.z * mid)) hi = mid; else lo = mid; }
+      const x = o.x + d.x * hi, z = o.z + d.z * hi; return { x, y: Core.heightAt(x, z), z };
+    }
+    prev = t;
+  }
+  return null;
+}
 renderer.domElement.addEventListener('pointerdown', e => {
-  ndc.set(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
-  ray.setFromCamera(ndc, camera);
-  if (!ray.ray.intersectPlane(plane, hit)) return;
-  hit.x = Core.clamp(hit.x); hit.z = Core.clamp(hit.z);
-  marker.position.set(hit.x, 0.03, hit.z); marker.visible = true;
-  send({ t: 'move', x: hit.x, z: hit.z });
+  const h = pickTerrain(e.clientX, e.clientY); if (!h) return;
+  marker.position.set(h.x, h.y + .06, h.z); marker.visible = true;
+  send({ t: 'move', x: h.x, z: h.z });
 });
 
-/* ---------- loop ---------- */
+/* ================= main loop ================= */
 const v = new THREE.Vector3();
-let last = performance.now();
+let last = performance.now(), fpsN = 0, fpsT = 0, fps = 0, hudT = 0;
+function follow(a, k, now, tagRange) {
+  const prevX = a.group.position.x, prevZ = a.group.position.z;
+  a.group.position.lerp(a.target, k);
+  const x = a.group.position.x, z = a.group.position.z;
+  a.group.position.y = Core.heightAt(x, z);
+  if ((x - prevX) * (x - prevX) + (z - prevZ) * (z - prevZ) > 1e-6) a.group.rotation.y = Math.atan2(x - prevX, z - prevZ);
+  v.copy(a.group.position); v.y += 2.2; 
+  const dist = Math.hypot(x - camera.position.x, z - camera.position.z);
+  v.project(camera);
+  if (v.z < 1 && dist < tagRange) { a.tag.style.display = ''; a.tag.style.left = ((v.x + 1) / 2 * innerWidth) + 'px'; a.tag.style.top = ((1 - v.y) / 2 * innerHeight) + 'px'; }
+  else a.tag.style.display = 'none';
+}
 function frame(now) {
   const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  fpsN++; fpsT += dt; if (fpsT >= 1) { fps = fpsN; fpsN = 0; fpsT = 0; }
   const k = 1 - Math.exp(-12 * dt);
-  avatars.forEach(a => {
-    const prev = a.group.position.clone();
-    a.group.position.lerp(a.target, k);
-    const dx = a.group.position.x - prev.x, dz = a.group.position.z - prev.z;
-    if (dx * dx + dz * dz > 1e-6) a.group.rotation.y = Math.atan2(dx, dz);
-    v.copy(a.group.position); v.y = 2.1; v.project(camera);
-    if (v.z < 1) { a.tag.style.display = ''; a.tag.style.left = ((v.x + 1) / 2 * innerWidth) + 'px'; a.tag.style.top = ((1 - v.y) / 2 * innerHeight) + 'px'; }
-    else a.tag.style.display = 'none';
-  });
+  avatars.forEach(a => follow(a, k, now, 400));
+  for (const [id, a] of mons) { if (now - a.seen > 1500) { removeMon(id); continue; } follow(a, k, now, 45); }
   const me = avatars.get(myId);
   if (me) {
-    const want = me.group.position.clone().add(new THREE.Vector3(0, 12, 9));
-    camera.position.lerp(want, 1 - Math.exp(-5 * dt));
-    camera.lookAt(me.group.position);
-    if (marker.visible && me.group.position.distanceTo(marker.position) < 0.4) marker.visible = false;
+    const p = me.group.position;
+    camera.position.lerp(new THREE.Vector3(p.x, p.y + 12, p.z + 9), 1 - Math.exp(-5 * dt));
+    const gh = Core.heightAt(camera.position.x, camera.position.z) + 3; if (camera.position.y < gh) camera.position.y = gh;
+    camera.lookAt(p);
+    planChunks(p.x, p.z);
+    if (marker.visible && Math.hypot(p.x - marker.position.x, p.z - marker.position.z) < .5) marker.visible = false;
+    hudT += dt;
+    if (hudT > .25) {
+      hudT = 0;
+      const h = Core.heightAt(p.x, p.z); let place = Core.BIOMES[Core.biomeAt(p.x, p.z, h)].name;
+      for (const s of Core.nearSettlements(p.x, p.z)) if (Math.hypot(p.x - s.x, p.z - s.z) < s.r + 10) place = s.type[0].toUpperCase() + s.type.slice(1) + ' of ' + s.name;
+      locEl.textContent = place + (h < 0 ? ' (water)' : '');
+      statusEl.textContent = 'Online as ' + myName + '  |  ' + chunks.size + ' chunks  |  ' + fps + ' fps';
+    }
   }
+  pumpChunks();
+  water.position.set(camera.position.x, 0, camera.position.z);
   renderer.render(scene, camera);
   requestAnimationFrame(frame);
 }
